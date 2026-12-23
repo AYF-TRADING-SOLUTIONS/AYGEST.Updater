@@ -16,16 +16,38 @@ namespace AYGEST.Updater
         //Downalod teste: https://github.com/AYF-TRADING-SOLUTIONS/AYGEST.Updater/releases/latest/download/AYGEST_UPDATE_1.0.2.exe
         // Repo público de updates (o teu)
         // Base: https://github.com/AYF-TRADING-SOLUTIONS/AYGEST.Updater/releases/latest/download/
-        private const string DownloadBase =
-            "https://github.com/AYF-TRADING-SOLUTIONS/AYGEST.Updater/releases/latest/download/";
+        private const string ReleasesBase =
+            "https://github.com/AYF-TRADING-SOLUTIONS/AYGEST.Updater/releases/";
+
+        // «--canal=online|opcional» (23/12/2026): de que release se lê o version.json e o instalador. Só estes dois nomes e
+        // nunca um endereço por argumento: o Updater corre como administrador e executa o que descarrega.
+        private string _canal = null;
+
+        private string DownloadBase
+        {
+            get { return ReleasesBase + (_canal == null ? "latest/download/" : "download/" + _canal + "/"); }
+        }
 
         private const string AppExeName = "AYGEST ERP.exe";
         private static readonly string InstallDir = @"C:\AYF\AYGEST";
         private static readonly string UpdaterDir = @"C:\AYF\Updater";
         private static readonly string WorkDir = Path.Combine(UpdaterDir, "work");
 
+        /// <summary>
+        /// Sinal em ficheiro que substitui o argumento <c>--updated</c>: o AYGEST é
+        /// relançado pelo Explorador (para não herdar a elevação do Updater) e o
+        /// Explorador não encaminha argumentos. Fica em <c>C:\AYF\Updater</c>, e não em
+        /// <c>work</c>, para não ser apanhado por limpezas da pasta de trabalho.
+        /// </summary>
+        internal static readonly string FicheiroSinalActualizado =
+            Path.Combine(UpdaterDir, "actualizado.flag");
+
         private bool _restart = false;
         private int? _parentPid = null;
+
+        // «--autorizada=<versão>»: a versão que o AYGEST confirmou que a licença deixa instalar (níveis de actualização,
+        // 07/12/2026). Sem ela só se instalam releases gerais e correctivas.
+        private string _versaoAutorizada = null;
         private bool _allowClose = false;
         public UpdaterForm(string[] args)
         {
@@ -52,6 +74,15 @@ namespace AYGEST.Updater
                 if (a.Equals("--restart", StringComparison.OrdinalIgnoreCase))
                     _restart = true;
 
+                if (a.Equals("--canal=online", StringComparison.OrdinalIgnoreCase))
+                    _canal = "online";
+
+                if (a.Equals("--canal=opcional", StringComparison.OrdinalIgnoreCase))
+                    _canal = "opcional";
+
+                if (a.StartsWith("--autorizada=", StringComparison.OrdinalIgnoreCase))
+                    _versaoAutorizada = a.Substring("--autorizada=".Length).Trim();
+
                 if (a.StartsWith("--parentPid=", StringComparison.OrdinalIgnoreCase))
                 {
                     var s = a.Substring("--parentPid=".Length);
@@ -65,6 +96,25 @@ namespace AYGEST.Updater
             if (!_allowClose)
             {
                 e.Cancel = true;
+
+                // Cancelar em silêncio fazia a janela parecer bloqueada, e o utilizador
+                // ia ao gestor de tarefas - que é precisamente a pior altura para matar
+                // o processo, porque pode estar a meio da instalação. Explicar porquê.
+                //
+                // Fecho pedido pelo Windows (encerrar sessão, desligar) não leva aviso:
+                // não há lá ninguém para o ler.
+                if (e.CloseReason == CloseReason.UserClosing)
+                {
+                    MessageBox.Show(
+                        this,
+                        "A actualização está a decorrer e não pode ser interrompida a meio.\n\n" +
+                        "Aguarde que termine. Se falhar, a janela liberta-se sozinha e poderá " +
+                        "fechá-la.",
+                        "AYGEST ERP",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+
                 return;
             }
             base.OnFormClosing(e);
@@ -83,7 +133,7 @@ namespace AYGEST.Updater
                 var local = GetLocalVersionAYGEST();
                 SetStatus($"Versão instalada: {local}", 10);
 
-                // 3) baixar version.json direto do Latest
+                // 3) baixar version.json da release do canal (a «latest», salvo --canal)
                 SetStatus("A verificar atualização...", 18);
 
                 var versionUrl = DownloadBase + "version.json";
@@ -101,17 +151,21 @@ namespace AYGEST.Updater
                 if (remote <= local)
                 {
                     SetStatus("Sem atualização. A iniciar AYGEST...", 100);
-                    Thread.Sleep(10000); // pequena pausa pra UX
+
+                    // Task.Delay e não Thread.Sleep: o Sleep corria na thread da interface
+                    // e deixava a janela dez segundos sem responder - sem repintar e sem
+                    // fechar. Era um dos casos em que só o gestor de tarefas a tirava do ecrã.
+                    await Task.Delay(1500);
+
                     if (_restart) StartApp(updatedFlag: true);
 
                     FinishAndClose();
                     return;
                 }
 
-                // 5) Update obrigatório
-                if (!info.mandatory)
+                // 5) Update obrigatório, ou uma correcção opcional que o utilizador mandou instalar no AYGEST (--autorizada)
+                if (!info.mandatory && !VersaoAutorizada(remote))
                 {
-                    // no teu caso podes nunca usar isto, mas mantive
                     SetStatus("Atualização disponível (não obrigatória). A iniciar AYGEST...", 100);
                     if (_restart) StartApp(updatedFlag: true);
 
@@ -119,7 +173,20 @@ namespace AYGEST.Updater
                     return;
                 }
 
-                // 6) Baixar instalador do Latest
+                // 5b) Níveis de actualização: uma release funcional ou exclusiva só com a autorização do AYGEST, que confirmou
+                //     a licença da empresa para ESTA versão (corrido à mão, ou com outra versão publicada entretanto, não instala).
+                if (!info.ChegaATodos() && !VersaoAutorizada(remote))
+                {
+                    SetStatus("A versão " + remote + " não está incluída na licença. A iniciar AYGEST...", 100);
+                    await Task.Delay(2500);
+
+                    if (_restart) StartApp(updatedFlag: true);
+
+                    FinishAndClose();
+                    return;
+                }
+
+                // 6) Baixar instalador da mesma release
                 var setupName = info.installerAssetName;
                 if (string.IsNullOrWhiteSpace(setupName))
                     throw new Exception("installerAssetName vazio no version.json.");
@@ -135,7 +202,7 @@ namespace AYGEST.Updater
 
                 // 7) Instalar silencioso (Inno)
                 SetStatus("A aplicar atualização...", 85);
-                var code = RunInnoSilent(setupPath);
+                var code = await RunInnoSilentAsync(setupPath);
 
                 if (code != 0)
                     throw new Exception("Instalação falhou. Código: " + code);
@@ -202,6 +269,20 @@ namespace AYGEST.Updater
 
             return new Version(0, 0, 0, 0);
         }
+        /// <summary>True quando o AYGEST passou «--autorizada» com esta mesma versão.</summary>
+        private bool VersaoAutorizada(Version remota)
+        {
+            Version autorizada;
+            return !string.IsNullOrWhiteSpace(_versaoAutorizada)
+                && Version.TryParse(_versaoAutorizada, out autorizada)
+                && Normalizar(autorizada) == Normalizar(remota);
+        }
+
+        private static Version Normalizar(Version v)
+        {
+            return new Version(v.Major, v.Minor, Math.Max(v.Build, 0), Math.Max(v.Revision, 0));
+        }
+
         private async Task<string> DownloadStringAsync(string url)
         {
             using (var http = CreateHttp())
@@ -256,7 +337,18 @@ namespace AYGEST.Updater
 
             SetProgress(endPercent);
         }
-        private int RunInnoSilent(string installerPath)
+        /// <summary>
+        /// Corre o instalador do Inno em modo silencioso e espera pelo fim SEM bloquear a
+        /// interface.
+        ///
+        /// A versão anterior fazia <c>p.WaitForExit()</c> directamente na thread da
+        /// interface, o que deixava a janela congelada durante toda a instalação - podiam
+        /// ser minutos, com a barra parada nos 85% e a janela a não responder nem ao
+        /// botão de fechar. Era a principal razão para se recorrer ao gestor de tarefas.
+        /// </summary>
+        /// <param name="installerPath">Caminho do instalador transferido.</param>
+        /// <returns>Código de saída do instalador; 1 se o processo não chegou a arrancar.</returns>
+        private async Task<int> RunInnoSilentAsync(string installerPath)
         {
             var args =
                 "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART " +
@@ -274,22 +366,71 @@ namespace AYGEST.Updater
             var p = Process.Start(psi);
             if (p == null) return 1;
 
-            p.WaitForExit();
-            return p.ExitCode;
+            using (p)
+            {
+                await Task.Run(() => p.WaitForExit());
+                return p.ExitCode;
+            }
         }
+        /// <summary>
+        /// Relança o AYGEST ERP depois da actualização, <b>sem</b> os privilégios de
+        /// administrador do Updater.
+        ///
+        /// Um processo-filho herda o token do pai, e o Updater passou a correr elevado
+        /// (ver app.manifest). Deixar o AYGEST herdar essa elevação traria efeitos
+        /// indesejados que ninguém associaria à actualização: as unidades de rede
+        /// mapeadas deixam de ser visíveis para um processo elevado (um Z: usado para
+        /// guardar relatórios desaparecia), o arrastar-e-largar do Explorador deixa de
+        /// funcionar por UIPI, e os ficheiros criados passam a ficar com dono
+        /// administrador.
+        ///
+        /// A saída é pedir ao Explorador que arranque a aplicação: ele corre com o token
+        /// normal do utilizador e o AYGEST nasce sem elevação. O Explorador não
+        /// encaminha argumentos, por isso o sinal "acabei de actualizar" vai por ficheiro
+        /// (ver <see cref="FicheiroSinalActualizado"/>), que o AYGEST lê e apaga.
+        /// </summary>
+        /// <param name="updatedFlag">Se deve assinalar ao AYGEST que vem de uma actualização.</param>
         private void StartApp(bool updatedFlag)
         {
             var exe = Path.Combine(InstallDir, AppExeName);
             if (!File.Exists(exe)) return;
 
-            var args = updatedFlag ? "--updated" : "";
-
-            Process.Start(new ProcessStartInfo
+            if (updatedFlag)
             {
-                FileName = exe,
-                Arguments = args,
-                UseShellExecute = true
-            });
+                try
+                {
+                    File.WriteAllText(FicheiroSinalActualizado, DateTime.Now.ToString("o"));
+                }
+                catch (Exception ex)
+                {
+                    // Sem o sinal o AYGEST apenas repete a verificação de versão, que não
+                    // encontrará nada de novo. Não é motivo para não o abrir.
+                    Log("Aviso: nao foi possivel escrever o sinal de actualizado: " + ex.Message);
+                }
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "explorer.exe",
+                    Arguments = "\"" + exe + "\"",
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                Log("Arranque pelo Explorador falhou (" + ex.Message + "); a arrancar directamente.");
+
+                // Recurso: arranca herdando a elevação. Vale mais um AYGEST elevado do
+                // que um utilizador sem aplicação nenhuma depois de actualizar.
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = exe,
+                    Arguments = updatedFlag ? "--updated" : "",
+                    UseShellExecute = true
+                });
+            }
         }
         private HttpClient CreateHttp()
         {

@@ -132,6 +132,7 @@
             this.btnCloseAction.Size = new System.Drawing.Size(140, 36);
             this.btnCloseAction.TabIndex = 5;
             this.btnCloseAction.Text = "Fechar";
+            this.btnCloseAction.Click += new System.EventHandler(this.btnClose_Click);
             // 
             // lbNovaVersao
             // 
